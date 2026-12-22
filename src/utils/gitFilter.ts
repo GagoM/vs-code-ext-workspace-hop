@@ -9,184 +9,196 @@ const ATTRIBUTES_COMMENT = "# WorkspaceHop — strip per-window color identity b
 const EXCLUDE_ENTRY = ".vscode/settings.json";
 const EXCLUDE_COMMENT = "# WorkspaceHop — hide per-window color file from git status";
 
+// Git operations are queued so our own calls never compete for .git/index.lock.
+let queue: Promise<unknown> = Promise.resolve();
+
 /**
- * Configures machine-local git settings so WorkspaceHop's color keys
- * in `.vscode/settings.json` don't pollute git:
+ * Configures machine-local git settings so WorkspaceHop's color keys in
+ * `.vscode/settings.json` neither show up in git nor get in its way.
  *
- * 1. `skip-worktree` (when enabled): hides the file from `git status`
- *    entirely so developers never see it as modified.
- * 2. Clean filter (always): strips managed color keys before staging,
- *    acting as a safety net if `skip-worktree` gets cleared by a pull
- *    that changes the file upstream.
+ * Tracked file: a clean filter strips the managed keys whenever git reads the
+ * file, and `syncIndex` records the file's new size in the index. Both are
+ * needed. Git compares sizes before it runs any filter, so without the second
+ * step the file shows as modified with an empty diff, and checkout, stash and
+ * rebase refuse to run.
  *
- * All changes are machine-local (.git/config, .git/index,
- * .git/info/attributes) — never committed or shared.
+ * Untracked file: hidden through `.git/info/exclude`.
  *
- * Idempotent and fully non-fatal: silently no-ops if git is unavailable,
- * the workspace is not a git repo, or any operation fails.
+ * `skip-worktree` is deliberately NOT used when the filter works. It hides the
+ * file from `git status`, but git also stops checking its content, so every
+ * checkout or stash that touches the file fails with "local changes would be
+ * overwritten". Earlier versions set it; it is cleared here. It remains only
+ * as a fallback for machines without python3, where the filter cannot run.
+ *
+ * With `hideColors` off, all of this is removed and the colors are ordinary,
+ * visible changes.
+ *
+ * All changes are machine-local (.git/config, .git/index, .git/info) — never
+ * committed or shared. Idempotent and non-fatal: silently no-ops if git is
+ * unavailable, the workspace is not a git repo, or any operation fails.
  */
-export async function ensureGitFilterConfigured(
+export function ensureGitFilterConfigured(
   workspacePath: string,
   extensionPath: string,
-  skipWorktreeEnabled: boolean
+  hideColors: boolean
+): Promise<void> {
+  const run = queue.then(() => configure(workspacePath, extensionPath, hideColors));
+  queue = run.catch(() => { /* keep the queue usable */ });
+  return run;
+}
+
+/** True while git is in the middle of an operation that rewrites the working
+ *  tree. Writing to settings.json then could make its next step fail. */
+export function isGitBusy(workspacePath: string): boolean {
+  const found = findGitDir(workspacePath);
+  return !!found && ["index.lock", "rebase-merge", "rebase-apply", "sequencer"]
+    .some(name => fs.existsSync(path.join(found.gitDir, name)));
+}
+
+async function configure(
+  workspacePath: string,
+  extensionPath: string,
+  hideColors: boolean
 ): Promise<void> {
   const found = findGitDir(workspacePath);
   if (!found) { return; }
-  if (!await isGitAvailable()) { return; }
+  if (!await succeeds("git", ["--version"])) { return; }
 
   const { gitDir, repoRoot } = found;
+  const infoDir = path.join(commonDir(gitDir), "info");
 
-  // ── Primary: skip-worktree (tracked files) + exclude (untracked files) ──
-  // skip-worktree only works on files already in the git index. For files
-  // that have never been committed (untracked), we write .git/info/exclude
-  // so git ignores them locally without polluting .gitignore.
-  const settingsAbsPath = path.join(repoRoot, SETTINGS_FILE);
-  if (skipWorktreeEnabled) {
-    if (fs.existsSync(settingsAbsPath)) {
-      const isTracked = await isFileTracked(repoRoot, SETTINGS_FILE);
-      if (isTracked) {
-        // Already in the index — apply skip-worktree directly.
-        await runGit(repoRoot, ["update-index", "--skip-worktree", SETTINGS_FILE]);
-      } else {
-        // Not in the index yet. Use --intent-to-add to register it (zero content,
-        // no staged changes) then immediately apply skip-worktree so git stops
-        // showing it. Also write the exclude entry as a belt-and-suspenders measure
-        // for repos where .gitignore doesn't force the file visible.
-        ensureExcludeEntry(gitDir);
-        await runGit(repoRoot, ["add", "--intent-to-add", SETTINGS_FILE]);
-        await runGit(repoRoot, ["update-index", "--skip-worktree", SETTINGS_FILE]);
-      }
+  await removeIntentToAdd(repoRoot);
+
+  if (!hideColors) {
+    await git(repoRoot, ["update-index", "--no-skip-worktree", SETTINGS_FILE]);
+    removeEntry(path.join(infoDir, "exclude"), EXCLUDE_ENTRY, EXCLUDE_COMMENT);
+    if (removeEntry(path.join(infoDir, "attributes"), ATTRIBUTES_ENTRY, ATTRIBUTES_COMMENT)) {
+      await git(repoRoot, ["config", "--local", "--remove-section", `filter.${FILTER_NAME}`]);
+      // The index still describes the filtered file as unchanged. A new mtime
+      // makes git read it again, so the colors show up as a real diff.
+      touch(path.join(repoRoot, SETTINGS_FILE));
     }
-  } else {
-    // User disabled the setting — remove skip-worktree and exclude entry
-    await runGit(repoRoot, ["update-index", "--no-skip-worktree", SETTINGS_FILE]);
-    removeExcludeEntry(gitDir);
-  }
-
-  // ── Safety net: clean filter strips managed keys when file is staged ─────
-  const scriptPath = path.join(extensionPath, "out", "utils", "workspacehop-clean-filter.py");
-  if (!fs.existsSync(scriptPath)) { return; }
-
-  // Normalize to forward slashes — git passes the command to sh, which
-  // requires forward slashes even on Windows when using Git for Windows.
-  const quotedScript = scriptPath.replace(/\\/g, "/");
-  const cleanCmd = `python3 "${quotedScript}"`;
-
-  for (const [key, value] of [
-    [`filter.${FILTER_NAME}.clean`, cleanCmd],
-    [`filter.${FILTER_NAME}.smudge`, "cat"],
-    [`filter.${FILTER_NAME}.required`, "false"],
-  ] as [string, string][]) {
-    await runGit(repoRoot, ["config", "--local", key, value]);
-  }
-
-  ensureAttributesEntry(gitDir);
-}
-
-// ─── .git/info/attributes ────────────────────────────────────────────────────
-
-function ensureAttributesEntry(gitDir: string): void {
-  const infoDir = path.join(gitDir, "info");
-  const attributesPath = path.join(infoDir, "attributes");
-
-  try {
-    if (!fs.existsSync(infoDir)) {
-      fs.mkdirSync(infoDir, { recursive: true });
-    }
-  } catch {
     return;
   }
 
-  let existing = "";
-  try {
-    existing = fs.readFileSync(attributesPath, "utf8");
-  } catch {
-    // File doesn't exist yet — will be created
-  }
-
-  const alreadyPresent = existing.split(/\r?\n/).some(l => l.trim() === ATTRIBUTES_ENTRY);
-  if (alreadyPresent) { return; }
-
-  const separator = existing.length > 0 && !existing.endsWith("\n") ? "\n" : "";
-  try {
-    fs.appendFileSync(
-      attributesPath,
-      `${separator}\n${ATTRIBUTES_COMMENT}\n${ATTRIBUTES_ENTRY}\n`,
-      "utf8"
-    );
-  } catch {
-    // Non-fatal — filesystem may be read-only
-  }
-}
-
-// ─── .git/info/exclude ───────────────────────────────────────────────────────
-
-/** Adds SETTINGS_FILE to .git/info/exclude so git ignores it locally.
- *  Used for untracked files where skip-worktree cannot apply. */
-function ensureExcludeEntry(gitDir: string): void {
-  const infoDir = path.join(gitDir, "info");
-  const excludePath = path.join(infoDir, "exclude");
-
-  try {
-    if (!fs.existsSync(infoDir)) {
-      fs.mkdirSync(infoDir, { recursive: true });
+  const scriptPath = path.join(extensionPath, "out", "utils", "workspacehop-clean-filter.py");
+  const filterWorks = fs.existsSync(scriptPath) && await succeeds("python3", ["-c", ""]);
+  if (filterWorks) {
+    // Forward slashes: git passes the command to sh, even on Windows.
+    // `%` is git's placeholder character, so a literal one is doubled.
+    const script = scriptPath.replace(/\\/g, "/").replace(/%/g, "%%");
+    for (const [key, value] of [
+      ["clean", `python3 "${script}" %f`],
+      ["smudge", "cat"],
+      ["required", "false"],
+    ]) {
+      await git(repoRoot, ["config", "--local", `filter.${FILTER_NAME}.${key}`, value]);
     }
-  } catch { return; }
+    addEntry(path.join(infoDir, "attributes"), ATTRIBUTES_ENTRY, ATTRIBUTES_COMMENT);
+  }
 
-  let existing = "";
-  try { existing = fs.readFileSync(excludePath, "utf8"); } catch { /* will create */ }
+  if (await git(repoRoot, ["ls-files", "--", SETTINGS_FILE])) {
+    await git(repoRoot, ["update-index", filterWorks ? "--no-skip-worktree" : "--skip-worktree", SETTINGS_FILE]);
+    if (filterWorks) { await syncIndex(repoRoot); }
+  } else {
+    addEntry(path.join(infoDir, "exclude"), EXCLUDE_ENTRY, EXCLUDE_COMMENT);
+  }
+}
 
-  const alreadyPresent = existing.split(/\r?\n/).some(l => l.trim() === EXCLUDE_ENTRY);
-  if (alreadyPresent) { return; }
+/**
+ * Records the current size and mtime of settings.json in the index when its
+ * filtered content is what the index already holds. Nothing gets staged: if
+ * the user has a real edit in the file, the hashes differ and it is left alone.
+ */
+async function syncIndex(repoRoot: string): Promise<void> {
+  if (await succeeds("git", ["diff-files", "--quiet", "--", SETTINGS_FILE], repoRoot)) { return; }
+
+  const staged = (await git(repoRoot, ["ls-files", "-s", "--", SETTINGS_FILE]))
+    ?.match(/^\d+ ([0-9a-f]+) 0\t[^\n]*$/); // no match while the file is in conflict
+  if (!staged) { return; }
+  const current = await git(repoRoot, ["hash-object", "--", SETTINGS_FILE]);
+  if (current === staged[1]) {
+    await git(repoRoot, ["update-index", "--", SETTINGS_FILE]);
+  }
+}
+
+/** Earlier versions registered untracked settings files with
+ *  `git add --intent-to-add` plus skip-worktree, which makes `git stash` fail.
+ *  Undo that pair only: a plain intent-to-add is the user's own. */
+async function removeIntentToAdd(repoRoot: string): Promise<void> {
+  const entry = await git(repoRoot, ["ls-files", "--debug", "--", SETTINGS_FILE]);
+  const flags = parseInt(entry?.match(/flags: ([0-9a-f]+)/)?.[1] ?? "0", 16);
+  const INTENT_TO_ADD = 0x20000000;
+  const SKIP_WORKTREE = 0x40000000;
+  if ((flags & INTENT_TO_ADD) && (flags & SKIP_WORKTREE)) {
+    await git(repoRoot, ["update-index", "--force-remove", "--", SETTINGS_FILE]);
+  }
+}
+
+// ─── .git/info files ─────────────────────────────────────────────────────────
+
+function addEntry(file: string, entry: string, comment: string): void {
+  const existing = readText(file);
+  if (existing.split(/\r?\n/).some(l => l.trim() === entry)) { return; }
 
   const separator = existing.length > 0 && !existing.endsWith("\n") ? "\n" : "";
   try {
-    fs.appendFileSync(excludePath, `${separator}\n${EXCLUDE_COMMENT}\n${EXCLUDE_ENTRY}\n`, "utf8");
-  } catch { /* non-fatal */ }
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.appendFileSync(file, `${separator}\n${comment}\n${entry}\n`, "utf8");
+  } catch { /* non-fatal — filesystem may be read-only */ }
 }
 
-/** Removes the WorkspaceHop exclude entry from .git/info/exclude. */
-function removeExcludeEntry(gitDir: string): void {
-  const excludePath = path.join(gitDir, "info", "exclude");
-  let existing = "";
-  try { existing = fs.readFileSync(excludePath, "utf8"); } catch { return; }
+/** Returns true if the entry was there and has been removed. */
+function removeEntry(file: string, entry: string, comment: string): boolean {
+  const lines = readText(file).split(/\r?\n/);
+  if (!lines.some(l => l.trim() === entry)) { return false; }
+  try {
+    fs.writeFileSync(file, lines.filter(l => l.trim() !== entry && l.trim() !== comment).join("\n"), "utf8");
+    return true;
+  } catch {
+    return false;
+  }
+}
 
-  const lines = existing.split(/\r?\n/);
-  const filtered = lines.filter(l => l.trim() !== EXCLUDE_ENTRY && l.trim() !== EXCLUDE_COMMENT);
-  if (filtered.length === lines.length) { return; } // nothing to remove
+function readText(file: string): string {
+  try { return fs.readFileSync(file, "utf8"); } catch { return ""; }
+}
 
-  try { fs.writeFileSync(excludePath, filtered.join("\n"), "utf8"); } catch { /* non-fatal */ }
+function touch(file: string): void {
+  const now = new Date();
+  try { fs.utimesSync(file, now, now); } catch { /* file may not exist */ }
 }
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
 
-function isFileTracked(cwd: string, file: string): Promise<boolean> {
+/** Runs git and returns its trimmed output, or undefined if it failed.
+ *  Uses execFile (not exec) so arguments never pass through a shell. */
+function git(cwd: string, args: string[]): Promise<string | undefined> {
   return new Promise(resolve => {
-    cp.execFile("git", ["ls-files", "--error-unmatch", file], { cwd, timeout: 5000 }, (err) => resolve(!err));
+    cp.execFile("git", args, { cwd, timeout: 5000 }, (err, stdout) => resolve(err ? undefined : stdout.trim()));
   });
 }
 
-
-function runGit(cwd: string, args: string[]): Promise<void> {
+function succeeds(command: string, args: string[], cwd?: string): Promise<boolean> {
   return new Promise(resolve => {
-    // Use execFile (not exec) to avoid shell injection — args passed directly.
-    cp.execFile("git", args, { cwd, timeout: 5000 }, () => resolve());
+    cp.execFile(command, args, { cwd, timeout: 5000 }, (err) => resolve(!err));
   });
 }
 
-function isGitAvailable(): Promise<boolean> {
-  return new Promise(resolve => {
-    cp.execFile("git", ["--version"], { timeout: 3000 }, (err) => resolve(!err));
-  });
+/** In a worktree, git reads info/attributes and info/exclude from the main
+ *  repository's .git directory, which the `commondir` file points to. */
+function commonDir(gitDir: string): string {
+  const pointer = readText(path.join(gitDir, "commondir")).trim();
+  return pointer ? path.resolve(gitDir, pointer) : gitDir;
 }
 
 /** Walks up from startPath to find the `.git` directory.
  *  Handles both standard repos (.git is a directory) and worktrees
  *  (.git is a file containing "gitdir: <path>").
  *
- *  Returns both the resolved gitDir (used for .git/info/attributes) and
- *  repoRoot (the working-tree root — the directory that actually contains
- *  .vscode/settings.json). For worktrees these differ: gitDir points into
+ *  Returns both the resolved gitDir (where the index and the state of a
+ *  running operation live) and repoRoot (the working-tree root — the directory
+ *  that actually contains .vscode/settings.json). For worktrees these differ: gitDir points into
  *  the main repo's .git/worktrees/<name> while repoRoot is the worktree
  *  checkout directory. */
 function findGitDir(startPath: string): { gitDir: string; repoRoot: string } | null {

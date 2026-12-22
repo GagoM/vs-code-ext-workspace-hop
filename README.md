@@ -85,7 +85,7 @@ During creation you can set a **nickname**, and WorkspaceHop will automatically 
 |---|---|---|---|
 | `workspacehop.accentOpacity` | number | `1` | Opacity of the color accent in the status bar (0–1) |
 | `workspacehop.maxVisibleTabs` | number | `5` | Maximum number of workspace tabs shown in the status bar at once (1–10). Use `‹` `›` arrows to page through the rest. |
-| `workspacehop.manageGitSkipWorktree` | boolean | `true` | When enabled, sets git's `skip-worktree` flag on `.vscode/settings.json` so per-window color changes don't appear as modified in `git status`. Disable if you prefer to manage this yourself. |
+| `workspacehop.manageGitSkipWorktree` | boolean | `true` | Keeps per-window colors in `.vscode/settings.json` out of `git status` and out of your commits, using a git filter local to your machine (requires `python3`). Your own edits to the file still show up as usual. When disabled, the colors appear in git like any other change. |
 
 ---
 

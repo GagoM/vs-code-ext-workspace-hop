@@ -8,7 +8,8 @@ import { getColorForWorkspace, saveColorForWorkspace } from "./core/colorManager
 import { getNicknameForWorkspace } from "./core/nicknameManager";
 import { startFocusServer, FocusServer } from "./core/focusServer";
 import { applyWorkspaceColor, clearWorkspaceColor } from "./utils/applyColors";
-import { ensureGitFilterConfigured } from "./utils/gitFilter";
+import { debounce } from "./utils/debounce";
+import { ensureGitFilterConfigured, isGitBusy } from "./utils/gitFilter";
 import { showSwitcher } from "./switcher/switcherPanel";
 import { showColorPicker } from "./colorPicker/colorPickerPanel";
 import {
@@ -50,53 +51,54 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     ? getNicknameForWorkspace(context, workspacePath) ?? ""
     : "";
 
-  // ── Git skip-worktree + clean filter ──────────────────────────────────────
-  // Helper so the idempotent call can be made in two places below.
-  const skipWorktreeEnabled = workspacePath
-    ? vscode.workspace
+  // ── Keep the colors out of git's way ──────────────────────────────────────
+  if (workspacePath) {
+    const syncGit = (): void => {
+      const hideColors = vscode.workspace
         .getConfiguration("workspacehop")
-        .get<boolean>("manageGitSkipWorktree", true)
-    : false;
-  const applyGitFilter = (): void => {
-    if (workspacePath) {
-      ensureGitFilterConfigured(workspacePath, context.extensionPath, skipWorktreeEnabled).catch(() => {});
-    }
-  };
+        .get<boolean>("manageGitSkipWorktree", true);
+      ensureGitFilterConfigured(workspacePath, context.extensionPath, hideColors).catch(() => {});
+    };
+    const syncGitSoon = debounce(syncGit, 300);
 
-  // First attempt: covers workspaces where .vscode/settings.json already exists.
-  applyGitFilter();
+    // Git has to be told about every write to settings.json, whoever made it,
+    // or it reports the file as modified and blocks checkout and stash.
+    const settingsWatcher = vscode.workspace.createFileSystemWatcher(
+      new vscode.RelativePattern(workspacePath, ".vscode/settings.json")
+    );
+    settingsWatcher.onDidChange(syncGitSoon);
+    settingsWatcher.onDidCreate(syncGitSoon);
 
-  if (color) {
-    await applyWorkspaceColor(color, true /* forceApply — ensures color re-lands after settings reload */).catch(() => {
-      // Non-fatal — might fail if workspace settings aren't writable
-    });
-    // Second attempt: on a brand-new workspace, applyWorkspaceColor() creates
-    // .vscode/settings.json. The first call above no-ops when the file is absent,
-    // so we re-run here to ensure skip-worktree is applied after the file exists.
-    applyGitFilter();
-
-    // ── Guard against VSCode's post-activation settings reload ───────────────
-    // VSCode sometimes resets workbench.colorCustomizations after the extension
-    // activates (its internal config reload races with our apply call). We watch
-    // for such changes during a short startup window and immediately re-apply.
-    const startupGuardUntil = Date.now() + 5000;
-    const startupGuard = vscode.workspace.onDidChangeConfiguration(async (e) => {
-      if (!e.affectsConfiguration("workbench.colorCustomizations")) {
-        return;
-      }
-      if (Date.now() > startupGuardUntil) {
-        startupGuard.dispose();
-        return;
-      }
-      // Check if our managed keys were cleared/overridden by the reload.
-      const ws = vscode.workspace.getConfiguration()
+    // The colors disappear when git checks out another version of the file, and
+    // when VSCode's own settings reload races with activation. Put them back,
+    // but not while git is still working: that could break its next step.
+    // Reads the saved color, because `color` lags behind changes made elsewhere.
+    const restoreColor = debounce(async () => {
+      const saved = getColorForWorkspace(context, workspacePath);
+      const current = vscode.workspace.getConfiguration()
         .inspect<Record<string, string>>("workbench.colorCustomizations")
         ?.workspaceValue ?? {};
-      if (!ws["titleBar.activeBackground"]) {
-        await applyWorkspaceColor(color, true).catch(() => {});
+      if (!saved || current["titleBar.activeBackground"]) { return; }
+      if (isGitBusy(workspacePath)) {
+        restoreColor();
+        return;
       }
-    });
-    context.subscriptions.push(startupGuard);
+      await applyWorkspaceColor(saved, true).catch(() => {});
+    }, 500);
+
+    context.subscriptions.push(
+      settingsWatcher,
+      vscode.workspace.onDidChangeConfiguration((e) => {
+        if (e.affectsConfiguration("workbench.colorCustomizations")) { restoreColor(); }
+      })
+    );
+
+    if (color) {
+      // forceApply — ensures color re-lands after settings reload.
+      // Non-fatal: might fail if workspace settings aren't writable.
+      await applyWorkspaceColor(color, true).catch(() => {});
+    }
+    syncGit();
   }
 
   // ── Post-create command (set by another window via pending-commands.json) ──

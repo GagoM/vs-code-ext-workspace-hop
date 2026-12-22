@@ -82,7 +82,7 @@
         "workspacehop.manageGitSkipWorktree": {
           "type": "boolean",
           "default": true,
-          "description": "When enabled, WorkspaceHop sets git's skip-worktree flag on .vscode/settings.json so per-window colors don't appear as modified in git status. Disable if you prefer to manage this yourself."
+          "description": "Keeps per-window colors in .vscode/settings.json out of git status and out of your commits, using a git filter local to your machine. Your own edits to the file still show up as usual. When disabled, the colors appear in git like any other change."
         },
         "workspacehop.maxVisibleTabs": {
           "type": "number",
@@ -112,11 +112,13 @@
   "scripts": {
     "vscode:prepublish": "npm run compile",
     "compile": "tsc -p ./ && node -e \"require('fs').copyFileSync('src/utils/workspacehop-clean-filter.py', 'out/utils/workspacehop-clean-filter.py')\"",
-    "watch": "tsc -watch -p ./"
+    "watch": "tsc -watch -p ./",
+    "test": "npm run compile && node --test test/gitFilter.test.js"
   },
   "devDependencies": {
     "@types/node": "^20.0.0",
     "@types/vscode": "^1.85.0",
+    "jsonc-parser": "^3.3.1",
     "typescript": "^5.3.0"
   }
 }

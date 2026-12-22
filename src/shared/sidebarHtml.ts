@@ -63,7 +63,7 @@ export function buildHtml(
       <label class="settings-toggle">
         <input type="checkbox" id="skip-worktree-toggle" ${skipWorktree ? "checked" : ""}>
         <span>Hide colors from git status</span>
-        ${infoTip(`Sets <code>git skip-worktree</code> on <code>.vscode/settings.json</code> so per-window colors never show as modified in <code>git status</code> or get accidentally committed.<br><br>
+        ${infoTip(`Keeps per-window colors in <code>.vscode/settings.json</code> out of <code>git status</code> and out of your commits. Your own edits to the file still show up as usual.<br><br>
             <strong>Global setting</strong> - applies to all workspaces.`)}
       </label>
     </div>
@@ -114,7 +114,7 @@ export function buildHtml(
       <label class="settings-toggle">
         <input type="checkbox" id="skip-worktree-toggle" ${skipWorktree ? "checked" : ""}>
         <span>Hide colors from git status</span>
-        ${infoTip(`Sets <code>git skip-worktree</code> on <code>.vscode/settings.json</code> so per-window colors never show as modified in <code>git status</code> or get accidentally committed.<br><br>
+        ${infoTip(`Keeps per-window colors in <code>.vscode/settings.json</code> out of <code>git status</code> and out of your commits. Your own edits to the file still show up as usual.<br><br>
             <strong>Global setting</strong> - applies to all workspaces.`)}
       </label>
     </div>
